@@ -71,55 +71,39 @@ console.log('🚀 Pools TiDB (BD1 y BD2) inicializados');
 // HELPERS
 // ============================================================
 
-/**
- * Convierte idRef a entero seguro y lanza error si no lo es.
- * Con logs de diagnóstico para ver exactamente qué llega.
- */
 function parseId(idRef, contexto = 'id') {
-    console.log(`🔍 parseId [${contexto}] - valor recibido:`, JSON.stringify(idRef),
-                '| tipo:', typeof idRef);
-
     const n = Number(idRef);
-    console.log(`🔍 parseId [${contexto}] - Number():`, n, '| esEntero:', Number.isInteger(n));
-
     if (!Number.isInteger(n) || n <= 0) {
         throw new Error(`id inválido en ${contexto}: ${JSON.stringify(idRef)}`);
     }
     return n;
 }
 
-/**
- * Convierte undefined → null para evitar errores de bind en mysql2.
- */
 function safe(v) {
     return v === undefined ? null : v;
 }
 
 /**
  * Aplica todos los UPDATE a la factura `idRef` en la conexión `conn`.
+ * Con logs detallados en el bucle secundario para localizar la query que falla.
  */
 async function aplicarUpdates(conn, idRef, b) {
-    console.log('🔍 aplicarUpdates - idRef:', JSON.stringify(idRef),
-                '| typeof:', typeof idRef);
-    console.log('🔍 aplicarUpdates - body keys:', Object.keys(b || {}));
-
     const idNum = parseId(idRef, 'aplicarUpdates');
 
+    // --- 1) UPDATE de la tabla principal ---
+    const sqlPrincipal = `UPDATE facturas
+         SET producto=?, cantidad=?, total=?, numero=?, dia=?, mes=?, anio=?,
+             cliente=?, direc_tel=?, total_mayor=?
+         WHERE id=?`;
     const paramsPrincipal = [
         safe(b.producto), safe(b.cantidad), safe(b.total), safe(b.numero),
         safe(b.dia), safe(b.mes), safe(b.anio), safe(b.cliente),
         safe(b.direc_tel), safe(b.total_mayor), idNum
     ];
-    console.log('🔍 aplicarUpdates - paramsPrincipal:', paramsPrincipal);
+    console.log('🔍 principal - idNum:', idNum);
+    await conn.query(sqlPrincipal, paramsPrincipal);
 
-    await conn.query(
-        `UPDATE facturas
-         SET producto=?, cantidad=?, total=?, numero=?, dia=?, mes=?, anio=?,
-             cliente=?, direc_tel=?, total_mayor=?
-         WHERE id=?`,
-        paramsPrincipal
-    );
-
+    // --- 2) Bucle de tablas secundarias ---
     for (let i = 2; i <= 9; i++) {
         const tabla = `facturas${i}`;
         const producto  = b[`producto${i}`];
@@ -127,20 +111,36 @@ async function aplicarUpdates(conn, idRef, b) {
         const total     = b[`total${i}`];
         const totalMay  = b[`total_mayor${i}`];
 
+        // Si no hay producto, borramos la fila secundaria
         if (producto == null || producto === '' || producto === '-') {
-            await conn.query(`DELETE FROM ${tabla} WHERE id=?`, [idNum]);
+            const sqlDel = `DELETE FROM ${tabla} WHERE id=?`;
+            const paramsDel = [idNum];
+            console.log(`🔍 ${tabla} DELETE - sql: ${sqlDel} | params:`, paramsDel);
+            await conn.query(sqlDel, paramsDel);
             continue;
         }
-        await conn.query(
-            `INSERT INTO ${tabla} (id, producto, cantidad, total, total_mayor)
-             VALUES (?, ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE
-                producto    = VALUES(producto),
-                cantidad    = VALUES(cantidad),
-                total       = VALUES(total),
-                total_mayor = VALUES(total_mayor)`,
-            [idNum, safe(producto), safe(cantidad), safe(total), safe(totalMay)]
-        );
+
+        // Si hay producto, UPSERT
+        const sql = `INSERT INTO ${tabla} (id, producto, cantidad, total, total_mayor)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        producto    = VALUES(producto),
+                        cantidad    = VALUES(cantidad),
+                        total       = VALUES(total),
+                        total_mayor = VALUES(total_mayor)`;
+        const params = [idNum, safe(producto), safe(cantidad), safe(total), safe(totalMay)];
+
+        console.log(`🔍 ${tabla} UPSERT - placeholders: ${(sql.match(/\?/g) || []).length} | params.length: ${params.length}`);
+        console.log(`🔍 ${tabla} UPSERT - params:`, params);
+
+        try {
+            await conn.query(sql, params);
+        } catch (e) {
+            console.error(`❌ FALLÓ en ${tabla}:`, e.message);
+            console.error(`   SQL: ${sql.replace(/\s+/g, ' ')}`);
+            console.error(`   Params:`, params);
+            throw e;
+        }
     }
 }
 
@@ -148,10 +148,7 @@ async function aplicarUpdates(conn, idRef, b) {
  * Borra la factura `idRef` de todas las tablas en la conexión `conn`.
  */
 async function aplicarDelete(conn, idRef) {
-    console.log('🔍 aplicarDelete - idRef:', JSON.stringify(idRef),
-                '| typeof:', typeof idRef);
     const idNum = parseId(idRef, 'aplicarDelete');
-
     const tablas = ['facturas2','facturas3','facturas4','facturas5',
                     'facturas6','facturas7','facturas8','facturas9'];
     for (const t of tablas) {
@@ -159,6 +156,17 @@ async function aplicarDelete(conn, idRef) {
     }
     await conn.query(`DELETE FROM facturas WHERE id=?`, [idNum]);
 }
+
+// ============================================================
+// ENDPOINT DE VERSIÓN (para verificar deploy)
+// ============================================================
+app.get('/api/version-debug', (req, res) => {
+    res.json({
+        version: 'v4-bucle-logs-2025',
+        timestamp: new Date().toISOString(),
+        commit: process.env.VERCEL_GIT_COMMIT_SHA || 'local'
+    });
+});
 
 // ============================================================
 // POST /factura
@@ -219,10 +227,7 @@ app.put('/api/facturas/:id', async (req, res) => {
     const { id } = req.params;
     const b = req.body;
 
-    console.log('📥 PUT /api/facturas/:id');
-    console.log('   id params:', JSON.stringify(id), '| typeof:', typeof id);
-    console.log('   body keys:', Object.keys(b || {}));
-    console.log('   body:', JSON.stringify(b));
+    console.log('📥 PUT /api/facturas/:id - id:', JSON.stringify(id));
 
     let c1, c2;
     let warningBd2 = null;
@@ -278,9 +283,6 @@ app.put('/api/facturas/:id', async (req, res) => {
 // ============================================================
 app.delete('/api/facturas/:id', async (req, res) => {
     const idFactura = req.params.id;
-    console.log('📥 DELETE /api/facturas/:id - id:', JSON.stringify(idFactura),
-                '| typeof:', typeof idFactura);
-
     let c1, c2;
     let warningBd2 = null;
 
