@@ -51,7 +51,6 @@ const commonDbOptions = {
     queueLimit: 0,
     enableKeepAlive: true,
     keepAliveInitialDelay: 10000
-    // ⚠️ multipleStatements eliminado: ya no lo necesitamos
 };
 
 const poolConfig1 = process.env.DATABASE_URL
@@ -73,21 +72,24 @@ console.log('🚀 Pools TiDB (BD1 y BD2) inicializados');
 // ============================================================
 
 /**
- * Convierte un id (string o number) a entero seguro.
- * Lanza error si no es un entero válido. Esto evita el
- * ER_TRUNCATED_WRONG_VALUE de TiDB al comparar INT = 'string'.
+ * Convierte idRef a entero seguro y lanza error si no lo es.
+ * Con logs de diagnóstico para ver exactamente qué llega.
  */
-function parseId(idRef) {
-    const n = Number.parseInt(idRef, 10);
-    if (!Number.isFinite(n)) {
-        throw new Error(`id inválido: ${idRef}`);
+function parseId(idRef, contexto = 'id') {
+    console.log(`🔍 parseId [${contexto}] - valor recibido:`, JSON.stringify(idRef),
+                '| tipo:', typeof idRef);
+
+    const n = Number(idRef);
+    console.log(`🔍 parseId [${contexto}] - Number():`, n, '| esEntero:', Number.isInteger(n));
+
+    if (!Number.isInteger(n) || n <= 0) {
+        throw new Error(`id inválido en ${contexto}: ${JSON.stringify(idRef)}`);
     }
     return n;
 }
 
 /**
- * Devuelve null si el valor es undefined; si no, el valor tal cual.
- * Evita que mysql2 lance "Bind parameters must not contain undefined".
+ * Convierte undefined → null para evitar errores de bind en mysql2.
  */
 function safe(v) {
     return v === undefined ? null : v;
@@ -95,20 +97,27 @@ function safe(v) {
 
 /**
  * Aplica todos los UPDATE a la factura `idRef` en la conexión `conn`.
- * Usa ON DUPLICATE KEY para crear filas secundarias que falten.
- * Borra las filas secundarias cuyo producto esté vacío.
  */
 async function aplicarUpdates(conn, idRef, b) {
-    const idNum = parseId(idRef);
+    console.log('🔍 aplicarUpdates - idRef:', JSON.stringify(idRef),
+                '| typeof:', typeof idRef);
+    console.log('🔍 aplicarUpdates - body keys:', Object.keys(b || {}));
+
+    const idNum = parseId(idRef, 'aplicarUpdates');
+
+    const paramsPrincipal = [
+        safe(b.producto), safe(b.cantidad), safe(b.total), safe(b.numero),
+        safe(b.dia), safe(b.mes), safe(b.anio), safe(b.cliente),
+        safe(b.direc_tel), safe(b.total_mayor), idNum
+    ];
+    console.log('🔍 aplicarUpdates - paramsPrincipal:', paramsPrincipal);
 
     await conn.query(
         `UPDATE facturas
          SET producto=?, cantidad=?, total=?, numero=?, dia=?, mes=?, anio=?,
              cliente=?, direc_tel=?, total_mayor=?
          WHERE id=?`,
-        [safe(b.producto), safe(b.cantidad), safe(b.total), safe(b.numero),
-         safe(b.dia), safe(b.mes), safe(b.anio), safe(b.cliente),
-         safe(b.direc_tel), safe(b.total_mayor), idNum]
+        paramsPrincipal
     );
 
     for (let i = 2; i <= 9; i++) {
@@ -139,7 +148,10 @@ async function aplicarUpdates(conn, idRef, b) {
  * Borra la factura `idRef` de todas las tablas en la conexión `conn`.
  */
 async function aplicarDelete(conn, idRef) {
-    const idNum = parseId(idRef);
+    console.log('🔍 aplicarDelete - idRef:', JSON.stringify(idRef),
+                '| typeof:', typeof idRef);
+    const idNum = parseId(idRef, 'aplicarDelete');
+
     const tablas = ['facturas2','facturas3','facturas4','facturas5',
                     'facturas6','facturas7','facturas8','facturas9'];
     for (const t of tablas) {
@@ -206,6 +218,12 @@ app.post('/factura', async (req, res) => {
 app.put('/api/facturas/:id', async (req, res) => {
     const { id } = req.params;
     const b = req.body;
+
+    console.log('📥 PUT /api/facturas/:id');
+    console.log('   id params:', JSON.stringify(id), '| typeof:', typeof id);
+    console.log('   body keys:', Object.keys(b || {}));
+    console.log('   body:', JSON.stringify(b));
+
     let c1, c2;
     let warningBd2 = null;
 
@@ -218,7 +236,8 @@ app.put('/api/facturas/:id', async (req, res) => {
 
         // ---- BD2 best-effort, localizando por numero ----
         try {
-            const [f1] = await c1.query('SELECT numero FROM facturas WHERE id=?', [parseId(id)]);
+            const idNum = parseId(id, 'PUT-bd2-lookup');
+            const [f1] = await c1.query('SELECT numero FROM facturas WHERE id=?', [idNum]);
             if (f1.length > 0) {
                 const numero = f1[0].numero;
                 c2 = await db2.getConnection();
@@ -259,11 +278,14 @@ app.put('/api/facturas/:id', async (req, res) => {
 // ============================================================
 app.delete('/api/facturas/:id', async (req, res) => {
     const idFactura = req.params.id;
+    console.log('📥 DELETE /api/facturas/:id - id:', JSON.stringify(idFactura),
+                '| typeof:', typeof idFactura);
+
     let c1, c2;
     let warningBd2 = null;
 
     try {
-        const idNum = parseId(idFactura);
+        const idNum = parseId(idFactura, 'DELETE');
 
         // ---- BD1 ----
         c1 = await db.getConnection();
@@ -311,7 +333,7 @@ app.delete('/api/facturas/:id', async (req, res) => {
 });
 
 // ============================================================
-// GETs (sin cambios funcionales, solo parseId donde aplica)
+// GETs
 // ============================================================
 app.get('/api/facturas-suma-mes-total/:mes/:anio', async (req, res) => {
     const mes = parseInt(req.params.mes, 10);
@@ -366,7 +388,7 @@ app.get('/api/facturas-count2', async (req, res) => {
 
 app.get('/api/facturas/:id', async (req, res) => {
     try {
-        const idNum = parseId(req.params.id);
+        const idNum = parseId(req.params.id, 'GET /api/facturas/:id');
         const [rows] = await db.query('SELECT * FROM facturas WHERE id=?', [idNum]);
         if (rows.length === 0) return res.status(404).json({ message: 'Registro no encontrado' });
         res.json(rows[0]);
@@ -434,7 +456,7 @@ app.get('/api/facturas-premio/:cliente', async (req, res) => {
 for (let i = 2; i <= 9; i++) {
     app.get(`/api/facturas${i}/:id`, async (req, res) => {
         try {
-            const idNum = parseId(req.params.id);
+            const idNum = parseId(req.params.id, `GET /api/facturas${i}/:id`);
             const [rows] = await db.query(`SELECT * FROM facturas${i} WHERE id=?`, [idNum]);
             if (rows.length === 0) return res.status(404).json({ message: 'Registro no encontrado' });
             res.json(rows[0]);
