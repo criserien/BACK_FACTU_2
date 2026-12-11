@@ -51,7 +51,7 @@ const commonDbOptions = {
     queueLimit: 0,
     enableKeepAlive: true,
     keepAliveInitialDelay: 10000
-    // ⚠️ OJO: quitamos multipleStatements. Ya no lo necesitamos.
+    // ⚠️ multipleStatements eliminado: ya no lo necesitamos
 };
 
 const poolConfig1 = process.env.DATABASE_URL
@@ -73,18 +73,42 @@ console.log('🚀 Pools TiDB (BD1 y BD2) inicializados');
 // ============================================================
 
 /**
+ * Convierte un id (string o number) a entero seguro.
+ * Lanza error si no es un entero válido. Esto evita el
+ * ER_TRUNCATED_WRONG_VALUE de TiDB al comparar INT = 'string'.
+ */
+function parseId(idRef) {
+    const n = Number.parseInt(idRef, 10);
+    if (!Number.isFinite(n)) {
+        throw new Error(`id inválido: ${idRef}`);
+    }
+    return n;
+}
+
+/**
+ * Devuelve null si el valor es undefined; si no, el valor tal cual.
+ * Evita que mysql2 lance "Bind parameters must not contain undefined".
+ */
+function safe(v) {
+    return v === undefined ? null : v;
+}
+
+/**
  * Aplica todos los UPDATE a la factura `idRef` en la conexión `conn`.
  * Usa ON DUPLICATE KEY para crear filas secundarias que falten.
  * Borra las filas secundarias cuyo producto esté vacío.
  */
 async function aplicarUpdates(conn, idRef, b) {
+    const idNum = parseId(idRef);
+
     await conn.query(
         `UPDATE facturas
          SET producto=?, cantidad=?, total=?, numero=?, dia=?, mes=?, anio=?,
              cliente=?, direc_tel=?, total_mayor=?
          WHERE id=?`,
-        [b.producto, b.cantidad, b.total, b.numero, b.dia, b.mes, b.anio,
-         b.cliente, b.direc_tel, b.total_mayor, idRef]
+        [safe(b.producto), safe(b.cantidad), safe(b.total), safe(b.numero),
+         safe(b.dia), safe(b.mes), safe(b.anio), safe(b.cliente),
+         safe(b.direc_tel), safe(b.total_mayor), idNum]
     );
 
     for (let i = 2; i <= 9; i++) {
@@ -95,7 +119,7 @@ async function aplicarUpdates(conn, idRef, b) {
         const totalMay  = b[`total_mayor${i}`];
 
         if (producto == null || producto === '' || producto === '-') {
-            await conn.query(`DELETE FROM ${tabla} WHERE id=?`, [idRef]);
+            await conn.query(`DELETE FROM ${tabla} WHERE id=?`, [idNum]);
             continue;
         }
         await conn.query(
@@ -106,7 +130,7 @@ async function aplicarUpdates(conn, idRef, b) {
                 cantidad    = VALUES(cantidad),
                 total       = VALUES(total),
                 total_mayor = VALUES(total_mayor)`,
-            [idRef, producto, cantidad, total, totalMay]
+            [idNum, safe(producto), safe(cantidad), safe(total), safe(totalMay)]
         );
     }
 }
@@ -115,16 +139,17 @@ async function aplicarUpdates(conn, idRef, b) {
  * Borra la factura `idRef` de todas las tablas en la conexión `conn`.
  */
 async function aplicarDelete(conn, idRef) {
+    const idNum = parseId(idRef);
     const tablas = ['facturas2','facturas3','facturas4','facturas5',
                     'facturas6','facturas7','facturas8','facturas9'];
     for (const t of tablas) {
-        await conn.query(`DELETE FROM ${t} WHERE id=?`, [idRef]);
+        await conn.query(`DELETE FROM ${t} WHERE id=?`, [idNum]);
     }
-    await conn.query(`DELETE FROM facturas WHERE id=?`, [idRef]);
+    await conn.query(`DELETE FROM facturas WHERE id=?`, [idNum]);
 }
 
 // ============================================================
-// POST /factura (sin cambios, ya funcionaba)
+// POST /factura
 // ============================================================
 app.post('/factura', async (req, res) => {
     const b = req.body;
@@ -138,8 +163,9 @@ app.post('/factura', async (req, res) => {
         const sqlPrincipal = `INSERT INTO facturas
             (producto, cantidad, total, numero, dia, mes, anio, cliente, direc_tel, total_mayor)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-        const v = [b.producto, b.cantidad, b.total, b.numero, b.dia, b.mes,
-                   b.anio, b.cliente, b.direc_tel, b.total_mayor];
+        const v = [safe(b.producto), safe(b.cantidad), safe(b.total), safe(b.numero),
+                   safe(b.dia), safe(b.mes), safe(b.anio), safe(b.cliente),
+                   safe(b.direc_tel), safe(b.total_mayor)];
 
         const [r1] = await c1.query(sqlPrincipal, v);
         const [r2] = await c2.query(sqlPrincipal, v);
@@ -148,8 +174,10 @@ app.post('/factura', async (req, res) => {
 
         for (let i = 2; i <= 9; i++) {
             const tabla = `facturas${i}`;
-            const vals1 = [id1, b[`producto${i}`], b[`cantidad${i}`], b[`total${i}`], b[`total_mayor${i}`]];
-            const vals2 = [id2, b[`producto${i}`], b[`cantidad${i}`], b[`total${i}`], b[`total_mayor${i}`]];
+            const vals1 = [id1, safe(b[`producto${i}`]), safe(b[`cantidad${i}`]),
+                           safe(b[`total${i}`]), safe(b[`total_mayor${i}`])];
+            const vals2 = [id2, safe(b[`producto${i}`]), safe(b[`cantidad${i}`]),
+                           safe(b[`total${i}`]), safe(b[`total_mayor${i}`])];
             await c1.query(`INSERT INTO ${tabla} (id, producto, cantidad, total, total_mayor) VALUES (?,?,?,?,?)`, vals1);
             await c2.query(`INSERT INTO ${tabla} (id, producto, cantidad, total, total_mayor) VALUES (?,?,?,?,?)`, vals2);
         }
@@ -173,7 +201,7 @@ app.post('/factura', async (req, res) => {
 });
 
 // ============================================================
-// PUT /api/facturas/:id  ← CORREGIDO
+// PUT /api/facturas/:id
 // ============================================================
 app.put('/api/facturas/:id', async (req, res) => {
     const { id } = req.params;
@@ -182,15 +210,15 @@ app.put('/api/facturas/:id', async (req, res) => {
     let warningBd2 = null;
 
     try {
-        // ---- BD1: sí o sí ----
+        // ---- BD1 ----
         c1 = await db.getConnection();
         await c1.beginTransaction();
         await aplicarUpdates(c1, id, b);
         await c1.commit();
 
-        // ---- BD2: best-effort, localizando por `numero` ----
+        // ---- BD2 best-effort, localizando por numero ----
         try {
-            const [f1] = await c1.query('SELECT numero FROM facturas WHERE id=?', [id]);
+            const [f1] = await c1.query('SELECT numero FROM facturas WHERE id=?', [parseId(id)]);
             if (f1.length > 0) {
                 const numero = f1[0].numero;
                 c2 = await db2.getConnection();
@@ -200,7 +228,6 @@ app.put('/api/facturas/:id', async (req, res) => {
                     await aplicarUpdates(c2, f2[0].id, b);
                     await c2.commit();
                 } else {
-                    // No existe en BD2 → hacemos rollback de la transacción vacía
                     await c2.rollback();
                     warningBd2 = 'Factura no encontrada en BD2';
                 }
@@ -228,7 +255,7 @@ app.put('/api/facturas/:id', async (req, res) => {
 });
 
 // ============================================================
-// DELETE /api/facturas/:id  ← CORREGIDO
+// DELETE /api/facturas/:id
 // ============================================================
 app.delete('/api/facturas/:id', async (req, res) => {
     const idFactura = req.params.id;
@@ -236,9 +263,11 @@ app.delete('/api/facturas/:id', async (req, res) => {
     let warningBd2 = null;
 
     try {
+        const idNum = parseId(idFactura);
+
         // ---- BD1 ----
         c1 = await db.getConnection();
-        const [f1] = await c1.query('SELECT numero FROM facturas WHERE id=?', [idFactura]);
+        const [f1] = await c1.query('SELECT numero FROM facturas WHERE id=?', [idNum]);
         if (f1.length === 0) {
             c1.release();
             c1 = null;
@@ -247,7 +276,7 @@ app.delete('/api/facturas/:id', async (req, res) => {
         const numero = f1[0].numero;
 
         await c1.beginTransaction();
-        await aplicarDelete(c1, idFactura);
+        await aplicarDelete(c1, idNum);
         await c1.commit();
 
         // ---- BD2 best-effort, por numero ----
@@ -282,7 +311,7 @@ app.delete('/api/facturas/:id', async (req, res) => {
 });
 
 // ============================================================
-// GETs — sin cambios
+// GETs (sin cambios funcionales, solo parseId donde aplica)
 // ============================================================
 app.get('/api/facturas-suma-mes-total/:mes/:anio', async (req, res) => {
     const mes = parseInt(req.params.mes, 10);
@@ -337,10 +366,14 @@ app.get('/api/facturas-count2', async (req, res) => {
 
 app.get('/api/facturas/:id', async (req, res) => {
     try {
-        const [rows] = await db.query('SELECT * FROM facturas WHERE id=?', [req.params.id]);
+        const idNum = parseId(req.params.id);
+        const [rows] = await db.query('SELECT * FROM facturas WHERE id=?', [idNum]);
         if (rows.length === 0) return res.status(404).json({ message: 'Registro no encontrado' });
         res.json(rows[0]);
-    } catch {
+    } catch (err) {
+        if (err.message.startsWith('id inválido')) {
+            return res.status(400).json({ error: err.message });
+        }
         res.status(500).json({ error: 'Error interno del servidor' });
     }
 });
@@ -401,10 +434,14 @@ app.get('/api/facturas-premio/:cliente', async (req, res) => {
 for (let i = 2; i <= 9; i++) {
     app.get(`/api/facturas${i}/:id`, async (req, res) => {
         try {
-            const [rows] = await db.query(`SELECT * FROM facturas${i} WHERE id=?`, [req.params.id]);
+            const idNum = parseId(req.params.id);
+            const [rows] = await db.query(`SELECT * FROM facturas${i} WHERE id=?`, [idNum]);
             if (rows.length === 0) return res.status(404).json({ message: 'Registro no encontrado' });
             res.json(rows[0]);
-        } catch {
+        } catch (err) {
+            if (err.message.startsWith('id inválido')) {
+                return res.status(400).json({ error: err.message });
+            }
             res.status(500).json({ error: 'Error interno del servidor' });
         }
     });
@@ -465,6 +502,7 @@ app.put('/api/facturas-db2/:id', async (req, res) => {
         res.json({ message: `Factura ${id} actualizada en BD2` });
     } catch (err) {
         if (c) await c.rollback().catch(()=>{});
+        console.error('Error PUT /api/facturas-db2/:id:', err);
         res.status(500).json({ error: err.message });
     } finally {
         if (c) c.release();
@@ -482,6 +520,7 @@ app.delete('/api/facturas-db2/:id', async (req, res) => {
         res.json({ message: 'Eliminado correctamente de BD2' });
     } catch (err) {
         if (c) await c.rollback().catch(()=>{});
+        console.error('Error DELETE /api/facturas-db2/:id:', err);
         res.status(500).json({ error: err.message });
     } finally {
         if (c) c.release();
