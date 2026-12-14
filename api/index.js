@@ -279,12 +279,11 @@ app.put('/api/facturas/:id', async (req, res) => {
 });
 
 // ============================================================
-// DELETE /api/facturas/:id
+// DELETE /api/facturas/:id  → SOLO BD1 (NO toca BD2)
 // ============================================================
 app.delete('/api/facturas/:id', async (req, res) => {
     const idFactura = req.params.id;
-    let c1, c2;
-    let warningBd2 = null;
+    let c1;
 
     try {
         const idNum = parseId(idFactura, 'DELETE');
@@ -297,32 +296,16 @@ app.delete('/api/facturas/:id', async (req, res) => {
             c1 = null;
             return res.status(404).json({ message: 'La factura no fue encontrada en BD1' });
         }
-        const numero = f1[0].numero;
 
         await c1.beginTransaction();
         await aplicarDelete(c1, idNum);
         await c1.commit();
 
-        // ---- BD2 best-effort, por numero ----
-        try {
-            c2 = await db2.getConnection();
-            const [f2] = await c2.query('SELECT id FROM facturas WHERE numero=?', [numero]);
-            if (f2.length > 0) {
-                await c2.beginTransaction();
-                await aplicarDelete(c2, f2[0].id);
-                await c2.commit();
-            } else {
-                warningBd2 = 'Factura no encontrada en BD2';
-            }
-        } catch (errBd2) {
-            console.error('⚠️ DELETE en BD2 falló (BD1 ya borrada):', errBd2.message);
-            if (c2) await c2.rollback().catch(()=>{});
-            warningBd2 = 'BD2 no se pudo actualizar: ' + errBd2.message;
-        }
+        // ---- BD2 NO se toca ----
 
         res.json({
-            message: 'Factura eliminada de BD1 (y BD2 si estaba)',
-            warning_bd2: warningBd2
+            message: 'Factura eliminada solo de BD1 (BD2 intacta)',
+            warning_bd2: null
         });
     } catch (err) {
         if (c1) await c1.rollback().catch(()=>{});
@@ -330,7 +313,6 @@ app.delete('/api/facturas/:id', async (req, res) => {
         res.status(500).json({ error: 'Error interno al eliminar', detalles: err.message });
     } finally {
         if (c1) c1.release();
-        if (c2) c2.release();
     }
 });
 
