@@ -83,10 +83,6 @@ function safe(v) {
     return v === undefined ? null : v;
 }
 
-/**
- * Aplica todos los UPDATE a la factura `idRef` en la conexión `conn`.
- * Con logs detallados en el bucle secundario para localizar la query que falla.
- */
 async function aplicarUpdates(conn, idRef, b) {
     const idNum = parseId(idRef, 'aplicarUpdates');
 
@@ -111,16 +107,21 @@ async function aplicarUpdates(conn, idRef, b) {
         const total     = b[`total${i}`];
         const totalMay  = b[`total_mayor${i}`];
 
-        // Si no hay producto, borramos la fila secundaria
-        if (producto == null || producto === '' || producto === '-') {
+        const sinProducto = (producto == null || producto === '' || producto === '-');
+        const sinCantidad = (cantidad == null || Number(cantidad) === 0);
+        const sinTotal    = (total == null || Number(total) === 0);
+        const sinTotalMay = (totalMay == null || Number(totalMay) === 0);
+
+        // Borrar SOLO si todos los campos están vacíos
+        if (sinProducto && sinCantidad && sinTotal && sinTotalMay) {
             const sqlDel = `DELETE FROM ${tabla} WHERE id=?`;
             const paramsDel = [idNum];
-            console.log(`🔍 ${tabla} DELETE - sql: ${sqlDel} | params:`, paramsDel);
+            console.log(`🔍 ${tabla} DELETE (todo vacío) - params:`, paramsDel);
             await conn.query(sqlDel, paramsDel);
             continue;
         }
 
-        // Si hay producto, UPSERT
+        // Si hay algo (producto, cantidad, total o total_mayor), UPSERT
         const sql = `INSERT INTO ${tabla} (id, producto, cantidad, total, total_mayor)
                      VALUES (?, ?, ?, ?, ?)
                      ON DUPLICATE KEY UPDATE
@@ -130,7 +131,6 @@ async function aplicarUpdates(conn, idRef, b) {
                         total_mayor = VALUES(total_mayor)`;
         const params = [idNum, safe(producto), safe(cantidad), safe(total), safe(totalMay)];
 
-        console.log(`🔍 ${tabla} UPSERT - placeholders: ${(sql.match(/\?/g) || []).length} | params.length: ${params.length}`);
         console.log(`🔍 ${tabla} UPSERT - params:`, params);
 
         try {
@@ -144,9 +144,6 @@ async function aplicarUpdates(conn, idRef, b) {
     }
 }
 
-/**
- * Borra la factura `idRef` de todas las tablas en la conexión `conn`.
- */
 async function aplicarDelete(conn, idRef) {
     const idNum = parseId(idRef, 'aplicarDelete');
     const tablas = ['facturas2','facturas3','facturas4','facturas5',
@@ -158,11 +155,11 @@ async function aplicarDelete(conn, idRef) {
 }
 
 // ============================================================
-// ENDPOINT DE VERSIÓN (para verificar deploy)
+// ENDPOINT DE VERSIÓN
 // ============================================================
 app.get('/api/version-debug', (req, res) => {
     res.json({
-        version: 'v4-bucle-logs-2025',
+        version: 'v5-fix-fila2-2025',
         timestamp: new Date().toISOString(),
         commit: process.env.VERCEL_GIT_COMMIT_SHA || 'local'
     });
@@ -233,13 +230,11 @@ app.put('/api/facturas/:id', async (req, res) => {
     let warningBd2 = null;
 
     try {
-        // ---- BD1 ----
         c1 = await db.getConnection();
         await c1.beginTransaction();
         await aplicarUpdates(c1, id, b);
         await c1.commit();
 
-        // ---- BD2 best-effort, localizando por numero ----
         try {
             const idNum = parseId(id, 'PUT-bd2-lookup');
             const [f1] = await c1.query('SELECT numero FROM facturas WHERE id=?', [idNum]);
@@ -279,7 +274,7 @@ app.put('/api/facturas/:id', async (req, res) => {
 });
 
 // ============================================================
-// DELETE /api/facturas/:id  → SOLO BD1 (NO toca BD2)
+// DELETE /api/facturas/:id → SOLO BD1
 // ============================================================
 app.delete('/api/facturas/:id', async (req, res) => {
     const idFactura = req.params.id;
@@ -288,7 +283,6 @@ app.delete('/api/facturas/:id', async (req, res) => {
     try {
         const idNum = parseId(idFactura, 'DELETE');
 
-        // ---- BD1 ----
         c1 = await db.getConnection();
         const [f1] = await c1.query('SELECT numero FROM facturas WHERE id=?', [idNum]);
         if (f1.length === 0) {
@@ -300,8 +294,6 @@ app.delete('/api/facturas/:id', async (req, res) => {
         await c1.beginTransaction();
         await aplicarDelete(c1, idNum);
         await c1.commit();
-
-        // ---- BD2 NO se toca ----
 
         res.json({
             message: 'Factura eliminada solo de BD1 (BD2 intacta)',
