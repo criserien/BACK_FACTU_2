@@ -22,8 +22,9 @@ app.use(cors({
     origin: function (origin, callback) {
         if (!origin) return callback(null, true);
         const isAllowed = allowedOrigins.includes(origin);
+        const isVercel = origin.endsWith('.vercel.app');
         const isLocalhost = /^http:\/\/localhost(:\d+)?$/.test(origin);
-        if (isAllowed || isLocalhost) return callback(null, true);
+        if (isAllowed || isVercel || isLocalhost) return callback(null, true);
         console.warn('Origen bloqueado por CORS:', origin);
         callback(new Error('Bloqueado por políticas de CORS'));
     },
@@ -52,7 +53,6 @@ const commonDbOptions = {
     keepAliveInitialDelay: 10000
 };
 
-// ✅ FIX: mysql2 no acepta { uri: ... } en createPool. Se pasa la URI directamente.
 const db = process.env.DATABASE_URL
     ? mysql.createPool(process.env.DATABASE_URL)
     : mysql.createPool({ ...commonDbOptions, database: process.env.DB_NAME || 'test' });
@@ -79,6 +79,14 @@ function safe(v) {
     return v === undefined ? null : v;
 }
 
+/**
+ * Actualiza la tabla principal y las sub-facturas (facturas2..facturas9).
+ * Para las sub-facturas, primero verifica si existe una fila con ese id:
+ *   - Si existe → UPDATE
+ *   - Si no existe → INSERT
+ * Esto evita duplicados cuando el id no es PK/UNIQUE o cuando el id
+ * de la sub-factura no coincide con el de la factura principal.
+ */
 async function aplicarUpdates(conn, idRef, b) {
     const idNum = parseId(idRef, 'aplicarUpdates');
 
@@ -113,23 +121,35 @@ async function aplicarUpdates(conn, idRef, b) {
             continue;
         }
 
-        // Si hay algo (producto, cantidad, total o total_mayor), UPSERT
-        const sql = `INSERT INTO ${tabla} (id, producto, cantidad, total, total_mayor)
-                     VALUES (?, ?, ?, ?, ?)
-                     ON DUPLICATE KEY UPDATE
-                        producto    = VALUES(producto),
-                        cantidad    = VALUES(cantidad),
-                        total       = VALUES(total),
-                        total_mayor = VALUES(total_mayor)`;
-        const params = [idNum, safe(producto), safe(cantidad), safe(total), safe(totalMay)];
+        // Verificar si existe fila con ese id en la tabla
+        const [existe] = await conn.query(
+            `SELECT id FROM ${tabla} WHERE id=? LIMIT 1`,
+            [idNum]
+        );
 
-        try {
-            await conn.query(sql, params);
-        } catch (e) {
-            console.error(`FALLÓ en ${tabla}:`, e.message);
-            console.error(`   SQL: ${sql.replace(/\s+/g, ' ')}`);
-            console.error(`   Params:`, params);
-            throw e;
+        if (existe.length > 0) {
+            // UPDATE
+            const sql = `UPDATE ${tabla}
+                         SET producto=?, cantidad=?, total=?, total_mayor=?
+                         WHERE id=?`;
+            const params = [safe(producto), safe(cantidad), safe(total), safe(totalMay), idNum];
+            try {
+                await conn.query(sql, params);
+            } catch (e) {
+                console.error(`FALLÓ UPDATE en ${tabla}:`, e.message);
+                throw e;
+            }
+        } else {
+            // INSERT
+            const sql = `INSERT INTO ${tabla} (id, producto, cantidad, total, total_mayor)
+                         VALUES (?, ?, ?, ?, ?)`;
+            const params = [idNum, safe(producto), safe(cantidad), safe(total), safe(totalMay)];
+            try {
+                await conn.query(sql, params);
+            } catch (e) {
+                console.error(`FALLÓ INSERT en ${tabla}:`, e.message);
+                throw e;
+            }
         }
     }
 }
@@ -144,12 +164,29 @@ async function aplicarDelete(conn, idRef) {
     await conn.query(`DELETE FROM facturas WHERE id=?`, [idNum]);
 }
 
+/**
+ * Sincroniza una factura de una base a otra por numero.
+ * Evita duplicados: si hay varias filas con el mismo numero,
+ * actualiza la primera y no inserta nuevas.
+ */
+async function sincronizarPorNumero(connDestino, numero, b) {
+    const [filas] = await connDestino.query(
+        'SELECT id FROM facturas WHERE numero=? ORDER BY id ASC LIMIT 1',
+        [numero]
+    );
+    if (filas.length === 0) {
+        return { ok: false, motivo: 'Factura no encontrada en destino' };
+    }
+    await aplicarUpdates(connDestino, filas[0].id, b);
+    return { ok: true, id: filas[0].id };
+}
+
 // ============================================================
 // ENDPOINT DE VERSIÓN
 // ============================================================
 app.get('/api/version-debug', (req, res) => {
     res.json({
-        version: 'v5-fix-fila2-2025',
+        version: 'v6-fix-fila2-duplicados-2025',
         timestamp: new Date().toISOString(),
         commit: process.env.VERCEL_GIT_COMMIT_SHA || 'local'
     });
@@ -208,7 +245,7 @@ app.post('/factura', async (req, res) => {
 });
 
 // ============================================================
-// PUT /api/facturas/:id
+// PUT /api/facturas/:id  (BD1 → sincroniza BD2 por numero)
 // ============================================================
 app.put('/api/facturas/:id', async (req, res) => {
     const { id } = req.params;
@@ -230,13 +267,12 @@ app.put('/api/facturas/:id', async (req, res) => {
                 const numero = f1[0].numero;
                 c2 = await db2.getConnection();
                 await c2.beginTransaction();
-                const [f2] = await c2.query('SELECT id FROM facturas WHERE numero=?', [numero]);
-                if (f2.length > 0) {
-                    await aplicarUpdates(c2, f2[0].id, b);
+                const r = await sincronizarPorNumero(c2, numero, b);
+                if (r.ok) {
                     await c2.commit();
                 } else {
                     await c2.rollback();
-                    warningBd2 = 'Factura no encontrada en BD2';
+                    warningBd2 = r.motivo;
                 }
             } else {
                 warningBd2 = 'Factura no encontrada en BD1 (raro)';
@@ -476,25 +512,58 @@ app.get('/api/facturas-count-fechas-db2/:dia/:mes/:anio', async (req, res) => {
     }
 });
 
+// ============================================================
+// PUT /api/facturas-db2/:id  (BD2 → sincroniza BD1 por numero)
+// ============================================================
 app.put('/api/facturas-db2/:id', async (req, res) => {
     const { id } = req.params;
     const b = req.body;
-    let c;
+    let c2, c1;
+    let warningBd1 = null;
     try {
-        c = await db2.getConnection();
-        await c.beginTransaction();
-        await aplicarUpdates(c, id, b);
-        await c.commit();
-        res.json({ message: `Factura ${id} actualizada en BD2` });
+        c2 = await db2.getConnection();
+        await c2.beginTransaction();
+        await aplicarUpdates(c2, id, b);
+        await c2.commit();
+
+        // Sincronizar BD1 por numero
+        try {
+            const idNum = parseId(id, 'PUT-bd1-lookup');
+            const [f2] = await c2.query('SELECT numero FROM facturas WHERE id=?', [idNum]);
+            if (f2.length > 0) {
+                const numero = f2[0].numero;
+                c1 = await db.getConnection();
+                await c1.beginTransaction();
+                const r = await sincronizarPorNumero(c1, numero, b);
+                if (r.ok) {
+                    await c1.commit();
+                } else {
+                    await c1.rollback();
+                    warningBd1 = r.motivo;
+                }
+            } else {
+                warningBd1 = 'Factura no encontrada en BD2 (raro)';
+            }
+        } catch (errBd1) {
+            console.error('PUT en BD1 falló (BD2 ya actualizada):', errBd1.message);
+            if (c1) await c1.rollback().catch(()=>{});
+            warningBd1 = 'BD1 no se pudo actualizar: ' + errBd1.message;
+        }
+
+        res.json({ message: `Factura ${id} actualizada en BD2`, warning_bd1: warningBd1 });
     } catch (err) {
-        if (c) await c.rollback().catch(()=>{});
+        if (c2) await c2.rollback().catch(()=>{});
         console.error('Error PUT /api/facturas-db2/:id:', err);
         res.status(500).json({ error: err.message });
     } finally {
-        if (c) c.release();
+        if (c2) c2.release();
+        if (c1) c1.release();
     }
 });
 
+// ============================================================
+// DELETE /api/facturas-db2/:id → SOLO BD2
+// ============================================================
 app.delete('/api/facturas-db2/:id', async (req, res) => {
     const { id } = req.params;
     let c;
