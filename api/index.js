@@ -22,10 +22,9 @@ app.use(cors({
     origin: function (origin, callback) {
         if (!origin) return callback(null, true);
         const isAllowed = allowedOrigins.includes(origin);
-        const isVercel = origin.endsWith('.vercel.app');
         const isLocalhost = /^http:\/\/localhost(:\d+)?$/.test(origin);
-        if (isAllowed || isVercel || isLocalhost) return callback(null, true);
-        console.warn('❌ Origen bloqueado por CORS:', origin);
+        if (isAllowed || isLocalhost) return callback(null, true);
+        console.warn('Origen bloqueado por CORS:', origin);
         callback(new Error('Bloqueado por políticas de CORS'));
     },
     credentials: true,
@@ -53,19 +52,16 @@ const commonDbOptions = {
     keepAliveInitialDelay: 10000
 };
 
-const poolConfig1 = process.env.DATABASE_URL
-    ? { uri: process.env.DATABASE_URL }
-    : { ...commonDbOptions, database: process.env.DB_NAME || 'test' };
+// ✅ FIX: mysql2 no acepta { uri: ... } en createPool. Se pasa la URI directamente.
+const db = process.env.DATABASE_URL
+    ? mysql.createPool(process.env.DATABASE_URL)
+    : mysql.createPool({ ...commonDbOptions, database: process.env.DB_NAME || 'test' });
 
-const db = mysql.createPool(poolConfig1);
+const db2 = process.env.DATABASE_URL_2
+    ? mysql.createPool(process.env.DATABASE_URL_2)
+    : mysql.createPool({ ...commonDbOptions, database: process.env.DB_NAME_2 || 'test2' });
 
-const poolConfig2 = process.env.DATABASE_URL_2
-    ? { uri: process.env.DATABASE_URL_2 }
-    : { ...commonDbOptions, database: process.env.DB_NAME_2 || 'test2' };
-
-const db2 = mysql.createPool(poolConfig2);
-
-console.log('🚀 Pools TiDB (BD1 y BD2) inicializados');
+console.log('Pools TiDB (BD1 y BD2) inicializados');
 
 // ============================================================
 // HELPERS
@@ -96,7 +92,6 @@ async function aplicarUpdates(conn, idRef, b) {
         safe(b.dia), safe(b.mes), safe(b.anio), safe(b.cliente),
         safe(b.direc_tel), safe(b.total_mayor), idNum
     ];
-    console.log('🔍 principal - idNum:', idNum);
     await conn.query(sqlPrincipal, paramsPrincipal);
 
     // --- 2) Bucle de tablas secundarias ---
@@ -114,10 +109,7 @@ async function aplicarUpdates(conn, idRef, b) {
 
         // Borrar SOLO si todos los campos están vacíos
         if (sinProducto && sinCantidad && sinTotal && sinTotalMay) {
-            const sqlDel = `DELETE FROM ${tabla} WHERE id=?`;
-            const paramsDel = [idNum];
-            console.log(`🔍 ${tabla} DELETE (todo vacío) - params:`, paramsDel);
-            await conn.query(sqlDel, paramsDel);
+            await conn.query(`DELETE FROM ${tabla} WHERE id=?`, [idNum]);
             continue;
         }
 
@@ -131,12 +123,10 @@ async function aplicarUpdates(conn, idRef, b) {
                         total_mayor = VALUES(total_mayor)`;
         const params = [idNum, safe(producto), safe(cantidad), safe(total), safe(totalMay)];
 
-        console.log(`🔍 ${tabla} UPSERT - params:`, params);
-
         try {
             await conn.query(sql, params);
         } catch (e) {
-            console.error(`❌ FALLÓ en ${tabla}:`, e.message);
+            console.error(`FALLÓ en ${tabla}:`, e.message);
             console.error(`   SQL: ${sql.replace(/\s+/g, ' ')}`);
             console.error(`   Params:`, params);
             throw e;
@@ -224,8 +214,6 @@ app.put('/api/facturas/:id', async (req, res) => {
     const { id } = req.params;
     const b = req.body;
 
-    console.log('📥 PUT /api/facturas/:id - id:', JSON.stringify(id));
-
     let c1, c2;
     let warningBd2 = null;
 
@@ -254,7 +242,7 @@ app.put('/api/facturas/:id', async (req, res) => {
                 warningBd2 = 'Factura no encontrada en BD1 (raro)';
             }
         } catch (errBd2) {
-            console.error('⚠️ PUT en BD2 falló (BD1 ya actualizada):', errBd2.message);
+            console.error('PUT en BD2 falló (BD1 ya actualizada):', errBd2.message);
             if (c2) await c2.rollback().catch(()=>{});
             warningBd2 = 'BD2 no se pudo actualizar: ' + errBd2.message;
         }
@@ -415,7 +403,7 @@ app.get('/api/facturas-fecha/:dia/:mes/:anio', async (req, res) => {
         }));
         res.json(completas);
     } catch (err) {
-        console.error("❌ Error en lectura:", err);
+        console.error("Error en lectura:", err);
         res.status(500).json({ error: 'Error interno del servidor', detalles: err.message });
     }
 });
@@ -530,7 +518,7 @@ app.delete('/api/facturas-db2/:id', async (req, res) => {
 // ============================================================
 if (process.env.NODE_ENV !== 'production') {
     const PORT = process.env.PORT || 3000;
-    app.listen(PORT, () => console.log(`✅ Express en puerto ${PORT}`));
+    app.listen(PORT, () => console.log(`Express en puerto ${PORT}`));
 }
 
 module.exports = app;
